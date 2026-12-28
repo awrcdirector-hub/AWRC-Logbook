@@ -2,7 +2,8 @@ const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const { randomUUID } = require("crypto");
-const { nameKey, saveRegistration, matchingRegistrations } = require("./push-registrations");
+const { nameKey, saveRegistration } = require("./push-registrations");
+const { createNotificationDelivery, dispatchRecipient } = require("./notification-routing");
 let webPush = null;
 try {
   webPush = require("web-push");
@@ -21,6 +22,7 @@ const alwaysNotify = ["Axel Dickinson", "Tiffany Davies"];
 const vapidPublicKey = process.env.VAPID_PUBLIC_KEY || "";
 const vapidPrivateKey = process.env.VAPID_PRIVATE_KEY || "";
 const vapidSubject = process.env.VAPID_SUBJECT || "mailto:admin@awrc.local";
+const logbookNotifySecret = process.env.LOGBOOK_NOTIFY_SECRET || "";
 
 if (webPush && vapidPublicKey && vapidPrivateKey) {
   webPush.setVapidDetails(vapidSubject, vapidPublicKey, vapidPrivateKey);
@@ -92,6 +94,7 @@ function writeState(state) {
   serverState = normalizeState(state);
   writeLocalState(serverState);
   queueRemoteStateSave(serverState);
+  queueMicrotask(processNotificationQueue);
 }
 
 function stateStoreRequestUrl() {
@@ -238,41 +241,75 @@ function addAlert(state, alert) {
     createdAt: new Date().toISOString(),
     ...alert
   };
+  storedAlert.notificationDelivery = createNotificationDelivery(storedAlert);
   state.alerts.push(storedAlert);
   state.alerts = state.alerts.slice(-200);
-  sendWebPushAlert(state, storedAlert);
 }
 
-function sendWebPushAlert(state, alert) {
-  if (!webPush || !vapidPublicKey || !vapidPrivateKey) return;
-  const recipients = [...new Set((alert.recipients || []).filter(Boolean).map(nameKey))];
-  if (!recipients.length) return;
+let notificationQueueRunning = false;
+async function processNotificationQueue() {
+  if (notificationQueueRunning) return;
+  notificationQueueRunning = true;
+  try {
+    // Only alerts created by this version have a durable delivery record.
+    // Do not send notifications from historical alert records on deployment.
+    const now = Date.now();
+    const pending = readState().alerts.filter(alert => {
+      const delivery = alert.notificationDelivery;
+      return delivery?.version === 1 && delivery.expiresAt > now &&
+        delivery.nextAttemptAt <= now && delivery.recipients.some(item => item.status === "pending");
+    }).slice(0, 8);
+    for (const alert of pending) {
+      const latest = readState();
+      const delivery = alert.notificationDelivery;
+      const outing = latest.outings.find(item => item.id === alert.outingId);
+      if (alert.type === "overdue" && (!outing || outing.inAt)) {
+        const current = latest.alerts.find(item => item.id === alert.id);
+        if (current) {
+          current.notificationDelivery.recipients = current.notificationDelivery.recipients.map(item =>
+            item.status === "pending" ? { ...item, status: "cancelled" } : item);
+          current.updatedAt = new Date().toISOString();
+          writeState(latest);
+        }
+        continue;
+      }
+      const results = await Promise.all(delivery.recipients.filter(item => item.status === "pending")
+        .map(item => dispatchRecipient(alert, item.name, {
+          secret: logbookNotifySecret,
+          subscriptions: latest.subscriptions,
+          sendLegacy: webPush && vapidPublicKey && vapidPrivateKey ? (...args) => webPush.sendNotification(...args) : null,
+        })));
 
-  const expired = new Map();
-  const targets = matchingRegistrations(state.subscriptions || [], recipients);
-  const acceptedNames = new Set();
-  let accepted = 0, failed = 0;
-  const deliveries = targets.map(async item => {
-    try {
-      await webPush.sendNotification(item.subscription, JSON.stringify(alert), { TTL: 3600, urgency: "high", timeout: 10000 });
-      accepted++;
-      acceptedNames.add(nameKey(item.userName));
-    } catch (error) {
-      failed++;
-      if (error.statusCode === 404 || error.statusCode === 410) expired.set(item.subscription.endpoint, item.updatedAt);
-      console.warn("Logbook web push failed", error.statusCode || "network/timeout");
+      const current = readState();
+      const saved = current.alerts.find(item => item.id === alert.id);
+      if (!saved) continue;
+      for (const result of results) {
+        const recipient = saved.notificationDelivery.recipients.find(item => nameKey(item.name) === nameKey(result.name));
+        if (recipient) {
+          recipient.status = result.status;
+          recipient.attempts += 1;
+          recipient.hub = result.hub;
+          recipient.legacyAccepted = result.legacyAccepted;
+          recipient.lastAttemptAt = new Date().toISOString();
+        }
+        for (const expired of result.expired) {
+          current.subscriptions = current.subscriptions.filter(item =>
+            item.subscription?.endpoint !== expired.endpoint || item.updatedAt !== expired.updatedAt);
+        }
+      }
+      saved.notificationDelivery.nextAttemptAt = Date.now() + 60_000;
+      saved.updatedAt = new Date().toISOString();
+      console.log(JSON.stringify({ event: "logbook-notification-routing-result", type: saved.type,
+        hubAccepted: results.filter(result => result.status === "hub-accepted").length,
+        backupAccepted: results.filter(result => result.status === "backup-accepted").length,
+        unconfirmed: results.filter(result => result.status === "pending").length }));
+      writeState(current);
     }
-  });
-  Promise.allSettled(deliveries).then(() => {
-    console.log(JSON.stringify({ event: "logbook-notification-provider-result", type: alert.type,
-      accepted, failed, matchedDevices: targets.length, missingRecipients: recipients.filter(name => !acceptedNames.has(name)).length }));
-    if (!expired.size) return;
-    // Read current state after async provider calls, not a stale outing/roster snapshot.
-    const current = readState();
-    current.subscriptions = (current.subscriptions || []).filter(item =>
-      !expired.has(item.subscription?.endpoint) || expired.get(item.subscription.endpoint) !== item.updatedAt);
-    writeState(current);
-  }).catch(error => console.error("Could not persist expired Logbook registrations", error.message));
+  } catch (error) {
+    console.error("Logbook notification queue failed", error.message);
+  } finally {
+    notificationQueueRunning = false;
+  }
 }
 
 function overdueMinutes(now, dueAt) {
@@ -501,11 +538,7 @@ async function handleApi(request, response, url) {
   }
 
   if (request.method === "POST" && url.pathname === "/api/alerts") {
-    const body = await readBody(request);
-    state = readState();
-    addAlert(state, body);
-    writeState(state);
-    sendJson(response, 200, { ok: true });
+    sendJson(response, 403, { error: "Alerts are generated automatically by saved outing events. Reload the Logbook if this client is out of date." });
     return;
   }
 
@@ -567,8 +600,13 @@ async function startServer() {
   server.listen(port, () => {
     console.log(`AWRC Outing Logbook running at http://localhost:${port}`);
     if (stateStoreUrl) console.log("Persistent state store enabled");
+    console.log(logbookNotifySecret ? "Hub-first Logbook notification routing enabled" : "Hub routing not configured; Logbook backup only");
+    void processNotificationQueue();
+    setInterval(() => {
+      checkOverdueCrews();
+      void processNotificationQueue();
+    }, 15_000);
   });
 }
 
 startServer();
-setInterval(checkOverdueCrews, 15_000);

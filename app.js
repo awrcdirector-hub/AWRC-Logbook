@@ -1842,6 +1842,13 @@ async function pollSharedAlerts() {
         seenAlertKeys.add(key);
         return;
       }
+      const delivery = alert.notificationDelivery?.recipients?.find(item =>
+        String(item.name || "").trim().replace(/\s+/g, " ").toLowerCase() === notificationUserName().trim().replace(/\s+/g, " ").toLowerCase());
+      if (delivery && ["hub-accepted", "backup-accepted"].includes(delivery.status)) {
+        seenAlertKeys.add(key);
+        return;
+      }
+      if (delivery?.status === "pending" && delivery.attempts === 0) return;
       if (!registrationCheck && sendNotificationForAlert(alert)) seenAlertKeys.add(key);
     });
     localStorage.setItem(SEEN_ALERTS_KEY, JSON.stringify([...seenAlertKeys].slice(-300)));
@@ -1960,7 +1967,7 @@ async function enableNotifications() {
 
 function renderNotificationNotice() {
   if (!("Notification" in window)) {
-    els.notificationNotice.querySelector("p").textContent = "This browser does not support notifications.";
+    els.notificationNotice.querySelector("p").textContent = "Open the installed AWRC Hub app to enable notifications. Logbook backup is unavailable in this browser.";
     els.enableNotifications.textContent = "Unavailable";
     els.enableNotifications.disabled = true;
     return;
@@ -1968,33 +1975,33 @@ function renderNotificationNotice() {
 
   if (Notification.permission === "granted") {
     if (registrationCheck) {
-      els.notificationNotice.querySelector("p").textContent = "Checking this device’s notification registration...";
+      els.notificationNotice.querySelector("p").textContent = "Checking this device’s optional Logbook backup registration...";
       els.enableNotifications.textContent = "Checking";
       els.enableNotifications.disabled = true;
       return;
     }
     if (isPushRegisteredForCurrentUser()) {
-      els.notificationNotice.querySelector("p").textContent = `Enabled for ${notificationUserName() || "this device"}. This device only gets alerts addressed to that person.`;
-      els.enableNotifications.textContent = "Renew";
+      els.notificationNotice.querySelector("p").textContent = `Logbook backup registered for ${notificationUserName() || "this device"}. AWRC Hub is the primary notification system; open the Hub to check your main registration.`;
+      els.enableNotifications.textContent = "Renew backup";
       els.enableNotifications.disabled = false;
       return;
     }
 
-    els.notificationNotice.querySelector("p").textContent = "Notifications are allowed, but this device still needs to be registered for phone push alerts. Tap Enable once more.";
-    els.enableNotifications.textContent = "Enable";
+    els.notificationNotice.querySelector("p").textContent = "Enable notifications in AWRC Hub for both apps. You can also enable this optional Logbook backup.";
+    els.enableNotifications.textContent = "Enable backup";
     els.enableNotifications.disabled = false;
     return;
   }
 
   if (Notification.permission === "denied") {
-    els.notificationNotice.querySelector("p").textContent = "Notifications are blocked for this page. Change the browser site settings to allow them.";
+    els.notificationNotice.querySelector("p").textContent = "Logbook backup is blocked on this device. Enable your main notifications in the AWRC Hub app.";
     els.enableNotifications.textContent = "Blocked";
     els.enableNotifications.disabled = true;
     return;
   }
 
-  els.notificationNotice.querySelector("p").textContent = "Choose your name, then tap Enable once. Captains only get alerts for their own boat. Coaches and the safety officer get late and damage alerts.";
-  els.enableNotifications.textContent = "Enable";
+  els.notificationNotice.querySelector("p").textContent = "Enable notifications in AWRC Hub once for both apps. Captains get their own boat alerts; coaches and the safety officer get late and damage alerts. Separate Logbook backup is optional.";
+  els.enableNotifications.textContent = "Enable backup";
   els.enableNotifications.disabled = false;
 }
 

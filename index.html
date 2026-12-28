@@ -40,15 +40,16 @@
 
         <section class="notice" id="notificationNotice">
           <div>
-            <strong>Phone pop-up notifications</strong>
-            <p>This prototype can show browser notifications on this device. A live club version will need push notifications so alerts still arrive when the app is closed.</p>
+            <strong>Phone notifications</strong>
+            <p>Enable notifications in AWRC Hub once to receive both Logbook and Training Signup alerts. Existing Logbook-only registrations remain as a backup.</p>
+            <a href="https://awrc-hub.onrender.com/#notifications" class="picker-trigger">Open AWRC Hub to enable notifications</a>
             <label class="notify-person">
               This device belongs to
               <button id="notifyPersonSearch" class="picker-trigger" type="button">Choose your name</button>
               <input id="notifyPerson" type="hidden">
             </label>
           </div>
-          <button type="button" id="enableNotifications">Enable</button>
+          <button type="button" id="enableNotifications">Enable backup</button>
         </section>
 
         <section class="view active" id="view-signout">
@@ -259,6 +260,6 @@
       </div>
     </div>
 
-    <script src="app.js?v=20261228"></script>
+    <script src="app.js?v=20261228-hub"></script>
   </body>
 </html>
