@@ -2,6 +2,7 @@ const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const { randomUUID } = require("crypto");
+const { nameKey, saveRegistration, matchingRegistrations } = require("./push-registrations");
 let webPush = null;
 try {
   webPush = require("web-push");
@@ -244,39 +245,34 @@ function addAlert(state, alert) {
 
 function sendWebPushAlert(state, alert) {
   if (!webPush || !vapidPublicKey || !vapidPrivateKey) return;
-  const recipients = new Set((alert.recipients || []).filter(Boolean));
-  if (!recipients.size) return;
+  const recipients = [...new Set((alert.recipients || []).filter(Boolean).map(nameKey))];
+  if (!recipients.length) return;
 
-  const expiredEndpoints = new Set();
-  const latestByRecipient = new Map();
-  (state.subscriptions || [])
-    .filter((item) => recipients.has(item.userName) && item.subscription?.endpoint)
-    .forEach((item) => {
-      const existing = latestByRecipient.get(item.userName);
-      const existingTime = existing ? new Date(existing.updatedAt || existing.createdAt || 0).getTime() : 0;
-      const itemTime = new Date(item.updatedAt || item.createdAt || 0).getTime();
-      if (!existing || itemTime >= existingTime) latestByRecipient.set(item.userName, item);
-    });
-
-  const deliveries = [...latestByRecipient.values()]
-    .map((item) =>
-      webPush
-        .sendNotification(item.subscription, JSON.stringify(alert))
-        .catch((error) => {
-          if (error.statusCode === 404 || error.statusCode === 410) {
-            expiredEndpoints.add(item.subscription?.endpoint);
-          }
-          console.warn("Web push failed", item.userName, error.statusCode || error.message);
-        })
-    );
-
-  if (deliveries.length) {
-    Promise.allSettled(deliveries).then(() => {
-      if (!expiredEndpoints.size) return;
-      state.subscriptions = (state.subscriptions || []).filter((item) => !expiredEndpoints.has(item.subscription?.endpoint));
-      writeState(state);
-    });
-  }
+  const expired = new Map();
+  const targets = matchingRegistrations(state.subscriptions || [], recipients);
+  const acceptedNames = new Set();
+  let accepted = 0, failed = 0;
+  const deliveries = targets.map(async item => {
+    try {
+      await webPush.sendNotification(item.subscription, JSON.stringify(alert), { TTL: 3600, urgency: "high", timeout: 10000 });
+      accepted++;
+      acceptedNames.add(nameKey(item.userName));
+    } catch (error) {
+      failed++;
+      if (error.statusCode === 404 || error.statusCode === 410) expired.set(item.subscription.endpoint, item.updatedAt);
+      console.warn("Logbook web push failed", error.statusCode || "network/timeout");
+    }
+  });
+  Promise.allSettled(deliveries).then(() => {
+    console.log(JSON.stringify({ event: "logbook-notification-provider-result", type: alert.type,
+      accepted, failed, matchedDevices: targets.length, missingRecipients: recipients.filter(name => !acceptedNames.has(name)).length }));
+    if (!expired.size) return;
+    // Read current state after async provider calls, not a stale outing/roster snapshot.
+    const current = readState();
+    current.subscriptions = (current.subscriptions || []).filter(item =>
+      !expired.has(item.subscription?.endpoint) || expired.get(item.subscription.endpoint) !== item.updatedAt);
+    writeState(current);
+  }).catch(error => console.error("Could not persist expired Logbook registrations", error.message));
 }
 
 function overdueMinutes(now, dueAt) {
@@ -360,7 +356,7 @@ function time(value) {
 }
 
 async function handleApi(request, response, url) {
-  const state = readState();
+  let state = readState();
 
   if (request.method === "GET" && url.pathname === "/api/config") {
     sendJson(response, 200, state.config || defaultState().config);
@@ -373,7 +369,9 @@ async function handleApi(request, response, url) {
   }
 
   if (request.method === "POST" && url.pathname === "/api/config") {
-    state.config = mergeConfig(state.config || defaultState().config, await readBody(request));
+    const body = await readBody(request);
+    state = readState();
+    state.config = mergeConfig(state.config || defaultState().config, body);
     writeState(state);
     sendJson(response, 200, { ok: true, config: state.config });
     return;
@@ -387,32 +385,28 @@ async function handleApi(request, response, url) {
   if (request.method === "GET" && url.pathname === "/api/push/status") {
     const subscriptions = state.subscriptions || [];
     const userName = url.searchParams.get("userName") || "";
+    const endpoint = url.searchParams.get("endpoint") || "";
     sendJson(response, 200, {
       configured: Boolean(webPush && vapidPublicKey && vapidPrivateKey),
       subscriptionCount: subscriptions.length,
       users: [...new Set(subscriptions.map((item) => item.userName).filter(Boolean))].sort(),
-      userRegistered: userName ? subscriptions.some((item) => item.userName === userName && item.subscription?.endpoint) : null
+      userRegistered: userName ? subscriptions.some(item => nameKey(item.userName) === nameKey(userName) && item.subscription?.endpoint) : null,
+      deviceRegistered: Boolean(endpoint && subscriptions.some(item => item.subscription?.endpoint === endpoint)),
+      registered: Boolean(endpoint && subscriptions.some(item => item.subscription?.endpoint === endpoint && nameKey(item.userName) === nameKey(userName)))
     });
     return;
   }
 
   if (request.method === "POST" && url.pathname === "/api/push/subscribe") {
     const body = await readBody(request);
-    if (!body.userName || !body.subscription) {
+    if (!nameKey(body.userName) || typeof body.subscription?.endpoint !== "string" || !body.subscription.endpoint) {
       sendJson(response, 400, { error: "Missing userName or subscription" });
       return;
     }
-    const endpoint = body.subscription?.endpoint;
-    state.subscriptions = (state.subscriptions || []).filter(
-      (item) => item.subscription?.endpoint !== endpoint && item.userName !== body.userName
-    );
-    state.subscriptions.push({
-      id: randomUUID(),
-      userName: body.userName,
-      subscription: body.subscription,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString()
-    });
+    state = readState();
+    const next = saveRegistration(state.subscriptions || [], body.userName, body.subscription, body.restoreOnly === true);
+    if (!next) return sendJson(response, 409, { error: "This device belongs to another name. Confirm your name and enable again." });
+    state.subscriptions = next;
     writeState(state);
     sendJson(response, 200, { ok: true, userName: body.userName, subscriptionCount: state.subscriptions.length });
     return;
@@ -426,6 +420,7 @@ async function handleApi(request, response, url) {
 
   if (request.method === "POST" && url.pathname === "/api/outings") {
     const outing = await readBody(request);
+    state = readState();
     const existing = state.outings.find((item) => item.id === outing.id);
     if (!existing) {
       state.outings.unshift(outing);
@@ -448,6 +443,7 @@ async function handleApi(request, response, url) {
   const signInMatch = url.pathname.match(/^\/api\/outings\/([^/]+)\/sign-in$/);
   if (request.method === "POST" && signInMatch) {
     const body = await readBody(request);
+    state = readState();
     const outing = state.outings.find((item) => item.id === signInMatch[1]);
     if (!outing) {
       sendJson(response, 404, { error: "Outing not found" });
@@ -505,7 +501,9 @@ async function handleApi(request, response, url) {
   }
 
   if (request.method === "POST" && url.pathname === "/api/alerts") {
-    addAlert(state, await readBody(request));
+    const body = await readBody(request);
+    state = readState();
+    addAlert(state, body);
     writeState(state);
     sendJson(response, 200, { ok: true });
     return;
@@ -535,7 +533,7 @@ function serveStatic(request, response, url) {
     const headers = {
       "Content-Type": types[extension] || "text/plain"
     };
-    if ([".html", ".json", ".ico", ".png"].includes(extension)) {
+    if ([".html", ".json", ".ico", ".png", ".js"].includes(extension)) {
       headers["Cache-Control"] = "no-cache, no-store, must-revalidate";
       headers.Pragma = "no-cache";
       headers.Expires = "0";

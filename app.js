@@ -14,6 +14,8 @@ const API_BASE_URL = "";
 const LOGBOOK_WEBHOOK_URL = "";
 const BOAT_STATUS_WEBHOOK_URL = "";
 let pushPublicVapidKey = "";
+let registrationCheck = null;
+let verifiedPushUser = "";
 const ADMIN_PASSWORD = "2852";
 const ALERT_ROLES = {
   coaches: ["Axel Dickinson", "Allan Luff"],
@@ -354,7 +356,11 @@ document.addEventListener("visibilitychange", () => {
     renderNotificationNotice();
   }
 });
-window.addEventListener("focus", renderNotificationNotice);
+window.addEventListener("focus", () => { void verifyPushRegistration(); });
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) void verifyPushRegistration();
+});
+void verifyPushRegistration();
 
 function load() {
   const raw = localStorage.getItem(STORAGE_KEY);
@@ -1093,10 +1099,7 @@ function openNotificationPersonPicker() {
       els.notifyPerson.value = member.name;
       els.notifyPersonSearch.textContent = member.name;
       localStorage.setItem(NOTIFICATION_USER_KEY, member.name);
-      if (previousName && previousName !== member.name) {
-        localStorage.removeItem(PUSH_REGISTERED_KEY);
-        localStorage.removeItem(PUSH_REGISTERED_USER_KEY);
-      }
+      if (previousName && previousName !== member.name) clearPushRegistration();
       renderNotificationNotice();
       return true;
     }
@@ -1834,7 +1837,12 @@ async function pollSharedAlerts() {
     alerts.forEach((alert) => {
       const key = alert.key || alert.id || `${alert.type}-${alert.createdAt}`;
       if (seenAlertKeys.has(key)) return;
-      if (sendNotificationForAlert(alert)) seenAlertKeys.add(key);
+      // Do not replay old alerts just because a device has lost its registration.
+      if (Date.now() - Date.parse(alert.createdAt) > 60 * 60 * 1000 || isPushRegisteredForCurrentUser()) {
+        seenAlertKeys.add(key);
+        return;
+      }
+      if (!registrationCheck && sendNotificationForAlert(alert)) seenAlertKeys.add(key);
     });
     localStorage.setItem(SEEN_ALERTS_KEY, JSON.stringify([...seenAlertKeys].slice(-300)));
   } catch (error) {
@@ -1843,7 +1851,7 @@ async function pollSharedAlerts() {
 }
 
 function sendNotificationForAlert(alert) {
-  if (isPushRegisteredForCurrentUser()) return false;
+  if (registrationCheck || isPushRegisteredForCurrentUser() || !("Notification" in window) || Notification.permission !== "granted") return false;
   if (!shouldReceiveAlert(alert)) return false;
   sendNotification(alert.title || "Outing Logbook alert", alert.message || "Open Outing Logbook for details.", {
     tag: alert.key || alert.id || alert.type || "water-log-alert",
@@ -1856,16 +1864,76 @@ function shouldReceiveAlert(alert) {
   const recipients = Array.isArray(alert.recipients) ? alert.recipients.filter(Boolean) : [];
   if (!recipients.length) return false;
   const currentUser = notificationUserName();
-  return Boolean(currentUser && recipients.includes(currentUser));
+  return Boolean(currentUser && recipients.some(name => String(name).trim().replace(/\s+/g, " ").toLowerCase() === currentUser.trim().replace(/\s+/g, " ").toLowerCase()));
 }
 
 function notificationUserName() {
   return els.notifyPerson?.value || localStorage.getItem(NOTIFICATION_USER_KEY) || "";
 }
 
+function clearPushRegistration() {
+  verifiedPushUser = "";
+  localStorage.removeItem(PUSH_REGISTERED_KEY);
+  localStorage.removeItem(PUSH_REGISTERED_USER_KEY);
+}
+
+async function verifyPushRegistration() {
+  if (registrationCheck) return registrationCheck;
+  const userName = notificationUserName();
+  if (!userName || !("Notification" in window) || Notification.permission !== "granted" ||
+      !("serviceWorker" in navigator) || !("PushManager" in window)) {
+    clearPushRegistration();
+    renderNotificationNotice();
+    return;
+  }
+  const previouslyRegistered = localStorage.getItem(PUSH_REGISTERED_USER_KEY) === userName;
+  registrationCheck = (async () => {
+    let confirmed = false;
+    try {
+      const registration = await navigator.serviceWorker.getRegistration();
+      const subscription = await registration?.pushManager.getSubscription();
+      if (!subscription) return;
+      const publicKey = await getPushPublicKey();
+      if (!publicKey) return;
+      if (!subscriptionMatchesPushKey(subscription, publicKey)) return;
+      const params = new URLSearchParams({ userName, endpoint: subscription.endpoint });
+      const response = await fetch(`${API_BASE_URL}/api/push/status?${params}`, { cache: "no-store", signal: AbortSignal.timeout(10000) });
+      if (!response.ok) throw new Error("Cannot verify notification registration");
+      const status = await response.json();
+      if (notificationUserName() !== userName) return;
+      confirmed = status.registered === true;
+      if (!confirmed && !status.deviceRegistered && previouslyRegistered) {
+        await sendPushSubscription(subscription, userName, true);
+        confirmed = true;
+      }
+    } catch (error) {
+      console.warn("Notification registration could not be verified", error);
+    } finally {
+      if (notificationUserName() === userName) {
+        verifiedPushUser = confirmed ? userName : "";
+        if (confirmed) {
+          localStorage.setItem(PUSH_REGISTERED_KEY, "true");
+          localStorage.setItem(PUSH_REGISTERED_USER_KEY, userName);
+        } else localStorage.removeItem(PUSH_REGISTERED_KEY);
+      }
+      registrationCheck = null;
+      renderNotificationNotice();
+    }
+  })();
+  renderNotificationNotice();
+  return registrationCheck;
+}
+
+function subscriptionMatchesPushKey(subscription, publicKey) {
+  const actual = subscription?.options?.applicationServerKey;
+  if (!actual) return true;
+  const expected = urlBase64ToUint8Array(publicKey);
+  const bytes = new Uint8Array(actual);
+  return bytes.length === expected.length && bytes.every((byte, i) => byte === expected[i]);
+}
+
 function isPushRegisteredForCurrentUser() {
-  return localStorage.getItem(PUSH_REGISTERED_KEY) === "true"
-    && localStorage.getItem(PUSH_REGISTERED_USER_KEY) === notificationUserName();
+  return Boolean(verifiedPushUser && verifiedPushUser === notificationUserName());
 }
 
 async function enableNotifications() {
@@ -1878,6 +1946,7 @@ async function enableNotifications() {
     return;
   }
 
+  if (registrationCheck) await registrationCheck;
   const permission = Notification.permission === "granted" ? "granted" : await Notification.requestPermission();
   if (permission === "granted") {
     const pushReady = await registerDeviceForPush();
@@ -1898,10 +1967,16 @@ function renderNotificationNotice() {
   }
 
   if (Notification.permission === "granted") {
+    if (registrationCheck) {
+      els.notificationNotice.querySelector("p").textContent = "Checking this device’s notification registration...";
+      els.enableNotifications.textContent = "Checking";
+      els.enableNotifications.disabled = true;
+      return;
+    }
     if (isPushRegisteredForCurrentUser()) {
       els.notificationNotice.querySelector("p").textContent = `Enabled for ${notificationUserName() || "this device"}. This device only gets alerts addressed to that person.`;
-      els.enableNotifications.textContent = "Enabled";
-      els.enableNotifications.disabled = true;
+      els.enableNotifications.textContent = "Renew";
+      els.enableNotifications.disabled = false;
       return;
     }
 
@@ -1935,24 +2010,23 @@ async function registerDeviceForPush() {
     await registration.update().catch(() => {});
     await navigator.serviceWorker.ready;
     let subscription = await registration.pushManager.getSubscription();
-    subscription = subscription || (await subscribeForPush(registration, publicKey));
-
-    try {
-      await sendPushSubscription(subscription, userName);
-    } catch (error) {
-      console.warn("Push subscription failed; trying a fresh phone registration", error);
-      await subscription.unsubscribe().catch(() => {});
-      subscription = await subscribeForPush(registration, publicKey);
-      await sendPushSubscription(subscription, userName);
+    if (subscription) {
+      // Explicit Enable/Renew replaces an endpoint which may have expired at
+      // the provider even though the browser still reports a subscription.
+      await subscription.unsubscribe();
+      subscription = null;
     }
+    subscription = subscription || (await subscribeForPush(registration, publicKey));
+    await sendPushSubscription(subscription, userName);
+    if (notificationUserName() !== userName) return false;
+    verifiedPushUser = userName;
 
     localStorage.setItem(PUSH_REGISTERED_KEY, "true");
     localStorage.setItem(PUSH_REGISTERED_USER_KEY, userName);
     return true;
   } catch (error) {
     console.warn("Push registration failed", error);
-    localStorage.removeItem(PUSH_REGISTERED_KEY);
-    localStorage.removeItem(PUSH_REGISTERED_USER_KEY);
+    if (notificationUserName() === userName) { verifiedPushUser = ""; localStorage.removeItem(PUSH_REGISTERED_KEY); }
     return false;
   }
 }
@@ -1965,7 +2039,6 @@ function subscribeForPush(registration, publicKey) {
 }
 
 async function getPushPublicKey() {
-  if (pushPublicVapidKey) return pushPublicVapidKey;
   try {
     const response = await fetch(`${API_BASE_URL}/api/push/public-key`, { cache: "no-store" });
     if (!response.ok) return "";
@@ -1977,16 +2050,18 @@ async function getPushPublicKey() {
   }
 }
 
-async function sendPushSubscription(subscription, userName) {
+async function sendPushSubscription(subscription, userName, restoreOnly = false) {
   const response = await fetch(`${API_BASE_URL}/api/push/subscribe`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       subscription,
       userName,
+      restoreOnly,
       app: "AWRC Outing Logbook",
       registeredAt: new Date().toISOString()
-    })
+    }),
+    signal: AbortSignal.timeout(10000)
   });
   if (!response.ok) throw new Error("Notification registration was not saved.");
 }
